@@ -1,5 +1,6 @@
 import copy
 import numpy as np
+import warnings
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import List
@@ -134,19 +135,58 @@ class Interpolator1DPCP(Interpolator1D):
 
 
 class Interpolator1DMonotoneConvex(Interpolator1D):
-    """HW7: implement your own monotone, convex IFR interpolator here."""
+    """Join IFR nodes by straight lines and extrapolate at the endpoint rates."""
 
     def __init__(self, axis1: np.ndarray, values: np.ndarray,
                  extrapolation_method: ExtrapMethod) -> None:
+        axis1 = np.array(axis1, dtype=float, copy=True)
+        values = np.array(values, dtype=float, copy=True)
+        if axis1.ndim != 1 or values.shape != axis1.shape or not axis1.size:
+            raise ValueError("IFR times and rates must be nonempty vectors of equal length.")
+        if not np.all(np.isfinite(axis1)) or not np.all(np.isfinite(values)):
+            raise ValueError("IFR node times and rates must be finite.")
+        if extrapolation_method != ExtrapMethod.FLAT:
+            raise ValueError("The IFR interpolator requires FLAT extrapolation.")
+
+        widths = np.diff(axis1)
+        if np.any(widths <= 0):
+            raise ValueError("IFR node times must be strictly increasing.")
+
         super().__init__(axis1, values, InterpMethod.MONOTONE_CONVEX,
                          extrapolation_method)
-        # TODO: Prepare your interpolation method.
+        self._slopes = np.diff(values) / widths
+        # Allow rounding noise when checking equal secant slopes.
+        slope_tolerance = 1e-12 * np.max(np.abs(self._slopes), initial=0.0)
+        monotone = np.all(self._slopes >= 0) or np.all(self._slopes <= 0)
+        convex = np.all(np.diff(self._slopes) >= -slope_tolerance)
+        if not (monotone and convex):
+            warnings.warn(
+                "IFR nodes are incompatible with monotone convex interpolation. "
+                "Using piecewise-linear interpolation through the supplied rates.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        interval_areas = widths * (values[:-1] + values[1:]) / 2
+        self._node_areas = np.concatenate(([0.0], np.cumsum(interval_areas)))
 
     def interpolate(self, x: float) -> float:
-        raise NotImplementedError("HW7: implement interpolate")
+        return float(np.interp(x, self.axis1_, self.values_))
 
     def integrate(self, start_x: float, end_x: float) -> float:
-        raise NotImplementedError("HW7: implement integrate")
+        return self._primitive(end_x) - self._primitive(start_x)
+
+    def _primitive(self, x: float) -> float:
+        """Integrate from the first node to x, including the flat tails."""
+        if x <= self.axis1_[0]:
+            return float(self.values_[0] * (x - self.axis1_[0]))
+        if x >= self.axis1_[-1]:
+            return float(self._node_areas[-1] + self.values_[-1] * (x - self.axis1_[-1]))
+
+        left = np.searchsorted(self.axis1_, x, side="right") - 1
+        offset = x - self.axis1_[left]
+        return float(self._node_areas[left] +
+                     offset * (self.values_[left] + 0.5 * self._slopes[left] * offset))
 
     # Optional risk interface
     # The test cells for risk are not prepared but you can do it by your own.
